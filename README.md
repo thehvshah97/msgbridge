@@ -24,19 +24,20 @@ msgbridge/
 ├── connectors/
 │   ├── stdin/               # Read lines from stdin
 │   ├── stdout/              # Write messages to stdout ("raw" or "json")
-│   └── file/                # Read/append files (raw lines or JSONL envelope)
+│   ├── file/                # Read/append files (raw lines or JSONL envelope)
+│   ├── kafka/               # Kafka Source & Sink (franz-go, manual offset commit on Ack)
+│   └── sqs/                 # SQS Source & Sink (AWS SDK v2, LocalStack support, Delete on Ack)
 ├── transforms/
 │   └── contains/            # Starter filter keeping messages matching a substring
-└── examples/                # Runnable pipeline configs
+├── examples/                # Runnable pipeline configs
+└── docker-compose.yml       # Local Kafka (KRaft) + LocalStack (SQS)
 ```
 
-## Quickstart
-
-Phase 1 uses only the Go standard library (zero external dependencies).
+## Quickstart (Local Terminal)
 
 ```bash
-# Run unit tests
-go test -v ./...
+# Run all unit tests (no Docker required)
+go test -race -v ./...
 
 # Pipe lines straight through stdin -> stdout
 printf "hello\nworld\n" | go run ./cmd/bridge -config examples/stdin-to-stdout.json
@@ -45,6 +46,37 @@ printf "hello\nworld\n" | go run ./cmd/bridge -config examples/stdin-to-stdout.j
 printf "info: ok\nerror: timeout\ninfo: done\n" | go run ./cmd/bridge -config examples/stdin-filter-to-file.json
 cat output/errors.jsonl
 ```
+
+## Phase 2: Kafka ↔ SQS with Docker Compose
+
+Requires Docker (e.g., Docker Desktop, OrbStack, or Colima).
+
+```bash
+# 1. Start local Kafka (localhost:9092) and LocalStack SQS (localhost:4566)
+docker compose up -d
+
+# 2. Create the SQS queue in LocalStack
+docker exec msgbridge-localstack awslocal sqs create-queue --queue-name orders
+
+# 3. Start the Kafka -> SQS bridge
+go run ./cmd/bridge -config examples/kafka-to-sqs.json
+
+# 4. In another terminal, publish a message to Kafka
+docker exec -i msgbridge-kafka /opt/kafka/bin/kafka-console-producer.sh \
+  --bootstrap-server localhost:9092 --topic orders <<< '{"order_id":1,"status":"paid"}'
+
+# 5. Inspect what arrived in SQS (or run examples/sqs-to-stdout.json)
+docker exec msgbridge-localstack awslocal sqs receive-message \
+  --queue-url http://localhost:4566/000000000000/orders
+```
+
+You can also run the reverse flow (`examples/sqs-to-kafka.json`) or combine any source with any sink (e.g., `stdin` → `kafka`, `sqs` → `file`, `kafka` → `stdout`).
+
+## How Ack Propagation Works
+
+- **Kafka source:** Auto-commit is disabled. Offsets are committed only when `Ack(nil)` is called after the Sink confirms delivery.
+- **SQS source:** Messages are deleted via `DeleteMessage` only when `Ack(nil)` is called. If the Sink fails, the message becomes visible again after `visibility_timeout`.
+- **Both:** Ack callbacks use a fresh 5s timeout context so a message already written to the Sink still completes cleanly during graceful shutdown.
 
 ## Format Note
 
@@ -63,7 +95,7 @@ The `core/` package never needs to know about your new broker.
 ## Roadmap
 
 - [x] **Phase 1:** Core contracts, registry, pipeline runner, `stdin`/`stdout`/`file`, starter filter transform
-- [ ] **Phase 2:** Real broker pair — Kafka source → SQS sink (via Docker Compose + LocalStack)
+- [x] **Phase 2:** Real broker pair — Kafka source/sink + SQS source/sink + Docker Compose (Kafka KRaft + LocalStack)
 - [ ] **Phase 3:** Reliability — retries with exponential backoff, dead-letter queue (DLQ), bounded concurrency, graceful drain
 - [ ] **Phase 4:** Transforms & throughput — JSON remap/routing, fan-out to multiple sinks, batching (`SendMessageBatch`)
 - [ ] **Phase 5:** Extras — RabbitMQ / Redis Streams / NATS, YAML configs, Prometheus/OTel metrics, replay UI

@@ -1,0 +1,20 @@
+{
+  "name": "sqs-to-kafka",
+  "source": {
+    "type": "sqs",
+    "config": {
+      "queue_url": "http://localhost:4566/000000000000/orders",
+      "region": "us-east-1",
+      "endpoint": "http://localhost:4566",
+      "wait_time_seconds": 10,
+      "max_messages": 10
+    }
+  },
+  "sink": {
+    "type": "kafka",
+    "config": {
+      "brokers": ["localhost:9092"],
+      "topic": "orders-replayed"
+    }
+  }
+}
