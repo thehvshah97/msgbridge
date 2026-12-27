@@ -1,0 +1,19 @@
+# Binaries
+bin/
+*.exe
+*.out
+msgbridge
+
+# Test coverage
+*.cov
+coverage.txt
+
+# Local env / secrets
+.env
+.env.*
+
+# Runtime sample output
+output/
+
+# macOS
+.DS_Store

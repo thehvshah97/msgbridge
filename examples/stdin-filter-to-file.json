@@ -1,0 +1,21 @@
+{
+  "name": "stdin-filter-to-file",
+  "source": {
+    "type": "stdin"
+  },
+  "transforms": [
+    {
+      "type": "contains",
+      "config": {
+        "substring": "error"
+      }
+    }
+  ],
+  "sink": {
+    "type": "file",
+    "config": {
+      "path": "output/errors.jsonl",
+      "format": "json"
+    }
+  }
+}
