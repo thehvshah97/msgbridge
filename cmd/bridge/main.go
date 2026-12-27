@@ -9,6 +9,8 @@ import (
 	"syscall"
 
 	"github.com/thehvshah97/msgbridge/connectors/file"
+	"github.com/thehvshah97/msgbridge/connectors/kafka"
+	"github.com/thehvshah97/msgbridge/connectors/sqs"
 	"github.com/thehvshah97/msgbridge/connectors/stdin"
 	"github.com/thehvshah97/msgbridge/connectors/stdout"
 	"github.com/thehvshah97/msgbridge/core"
@@ -33,9 +35,13 @@ func main() {
 	// Sources
 	reg.RegisterSource("stdin", stdin.NewSource)
 	reg.RegisterSource("file", file.NewSource)
+	reg.RegisterSource("kafka", kafka.NewSource)
+	reg.RegisterSource("sqs", sqs.NewSource)
 	// Sinks
 	reg.RegisterSink("stdout", stdout.NewSink)
 	reg.RegisterSink("file", file.NewSink)
+	reg.RegisterSink("kafka", kafka.NewSink)
+	reg.RegisterSink("sqs", sqs.NewSink)
 	// Transforms
 	reg.RegisterTransform("contains", contains.New)
 

@@ -1,0 +1,18 @@
+{
+  "name": "sqs-to-stdout",
+  "source": {
+    "type": "sqs",
+    "config": {
+      "queue_url": "http://localhost:4566/000000000000/orders",
+      "region": "us-east-1",
+      "endpoint": "http://localhost:4566",
+      "wait_time_seconds": 5
+    }
+  },
+  "sink": {
+    "type": "stdout",
+    "config": {
+      "format": "json"
+    }
+  }
+}
