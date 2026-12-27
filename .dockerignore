@@ -1,0 +1,9 @@
+.git
+.github
+bin/
+output/
+*.out
+*.cov
+.DS_Store
+.env
+.env.*

@@ -92,6 +92,42 @@ You can also run the reverse flow (`examples/sqs-to-kafka.json`) or combine any 
 
 The `core/` package never needs to know about your new broker.
 
+## Install & Use in Other Projects
+
+### As a Go library
+```bash
+go get github.com/thehvshah97/msgbridge@v0.1.0
+```
+```go
+import (
+    "github.com/thehvshah97/msgbridge/connectors/kafka"
+    "github.com/thehvshah97/msgbridge/connectors/sqs"
+    "github.com/thehvshah97/msgbridge/core"
+)
+```
+
+### As a CLI (`go install` or GitHub Release binary)
+```bash
+# Via Go toolchain
+go install github.com/thehvshah97/msgbridge/cmd/bridge@v0.1.0
+
+# Or download a prebuilt binary from:
+# https://github.com/thehvshah97/msgbridge/releases
+```
+
+### As a Docker image
+```bash
+docker run --rm -v "$(pwd)/pipeline.json:/pipeline.json:ro" \
+  ghcr.io/thehvshah97/msgbridge:v0.1.0 -config /pipeline.json
+```
+
+### Cutting a Release
+Pushing any `v*` tag triggers [release.yml](.github/workflows/release.yml) to publish cross-platform binaries via GoReleaser and a multi-arch (`linux/amd64`, `linux/arm64`) image to GHCR:
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
 ## Roadmap
 
 - [x] **Phase 1:** Core contracts, registry, pipeline runner, `stdin`/`stdout`/`file`, starter filter transform
