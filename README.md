@@ -72,6 +72,34 @@ docker exec msgbridge-localstack awslocal sqs receive-message \
 
 You can also run the reverse flow (`examples/sqs-to-kafka.json`) or combine any source with any sink (e.g., `stdin` → `kafka`, `sqs` → `file`, `kafka` → `stdout`).
 
+## Phase 3: Reliability (Retries, DLQ, Concurrency, Graceful Drain)
+
+All reliability settings are optional in `PipelineConfig` (omitting them preserves Phase 1/2 defaults: 1 attempt, no DLQ, concurrency 1, `30s` shutdown timeout).
+
+See [examples/kafka-to-sqs-reliable.json](examples/kafka-to-sqs-reliable.json):
+
+```json
+{
+  "dlq": {
+    "type": "file",
+    "config": { "path": "output/orders-dlq.jsonl", "format": "json" }
+  },
+  "retry": {
+    "max_attempts": 3,
+    "initial_delay": "200ms",
+    "max_delay": "5s"
+  },
+  "concurrency": 4,
+  "buffer_size": 16,
+  "shutdown_timeout": "30s"
+}
+```
+
+- **Retries:** Transform and sink errors are retried with exponential backoff and equal jitter (`[delay/2, delay)`), cloning the message per attempt so mutating transforms do not corrupt retries.
+- **DLQ:** After retries are exhausted, the original unmutated message is written to the configured `dlq` sink with `dlq.error`, `dlq.attempts`, `dlq.pipeline`, and `dlq.timestamp` headers, and the source receives `Ack(nil)` so poison-pill messages do not block the stream. If the DLQ write fails (or no DLQ is configured), the source receives `Ack(err)` and the pipeline stops. (Note: SQS caps message attributes at 10 per message.)
+- **Bounded concurrency:** A shared worker pool processes up to `concurrency` messages concurrently with a bounded `buffer_size` queue (no ordering guarantee when `concurrency > 1`). The `file` and `stdout` sinks synchronize concurrent writes with a mutex.
+- **Graceful drain:** On `SIGINT`/`SIGTERM`, reading stops immediately while in-flight workers continue finishing transforms, retries, sink/DLQ writes, and acks up to `shutdown_timeout`. If the drain timeout expires, remaining in-flight messages are nacked for redelivery.
+
 ## How Ack Propagation Works
 
 - **Kafka source:** Auto-commit is disabled. Offsets are committed only when `Ack(nil)` is called after the Sink confirms delivery.
@@ -132,6 +160,6 @@ git push origin v0.1.0
 
 - [x] **Phase 1:** Core contracts, registry, pipeline runner, `stdin`/`stdout`/`file`, starter filter transform
 - [x] **Phase 2:** Real broker pair — Kafka source/sink + SQS source/sink + Docker Compose (Kafka KRaft + LocalStack)
-- [ ] **Phase 3:** Reliability — retries with exponential backoff, dead-letter queue (DLQ), bounded concurrency, graceful drain
+- [x] **Phase 3:** Reliability — retries with exponential backoff, dead-letter queue (DLQ), bounded concurrency, graceful drain
 - [ ] **Phase 4:** Transforms & throughput — JSON remap/routing, fan-out to multiple sinks, batching (`SendMessageBatch`)
 - [ ] **Phase 5:** Extras — RabbitMQ / Redis Streams / NATS, YAML configs, Prometheus/OTel metrics, replay UI

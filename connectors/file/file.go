@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/thehvshah97/msgbridge/core"
 )
@@ -98,7 +99,9 @@ func (s *Source) Close() error {
 }
 
 // Sink appends messages line-by-line to a file (useful for local testing and DLQs).
+// Safe for concurrent Write calls from multiple pipeline workers.
 type Sink struct {
+	mu     sync.Mutex
 	file   *os.File
 	format string
 }
@@ -122,6 +125,8 @@ func NewSink(raw json.RawMessage) (core.Sink, error) {
 }
 
 func (s *Sink) Write(_ context.Context, msg core.Message) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.format == "json" {
 		b, err := json.Marshal(msg)
 		if err != nil {
@@ -135,5 +140,7 @@ func (s *Sink) Write(_ context.Context, msg core.Message) error {
 }
 
 func (s *Sink) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.file.Close()
 }
