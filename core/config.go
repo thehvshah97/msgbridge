@@ -77,16 +77,25 @@ type PipelineConfig struct {
 }
 
 // LoadPipelineConfig reads and parses a JSON pipeline config file.
-// We start with JSON to keep core zero-dependency; YAML can be added later.
+// Core stays zero-dependency; use configloader.Load for YAML + JSON support.
 func LoadPipelineConfig(path string) (PipelineConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return PipelineConfig{}, fmt.Errorf("read config %q: %w", path, err)
 	}
 
+	cfg, err := ParsePipelineConfig(data)
+	if err != nil {
+		return PipelineConfig{}, fmt.Errorf("parse config %q: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// ParsePipelineConfig unmarshals, defaults, and validates JSON pipeline config bytes.
+func ParsePipelineConfig(data []byte) (PipelineConfig, error) {
 	var cfg PipelineConfig
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return PipelineConfig{}, fmt.Errorf("parse config %q: %w", path, err)
+		return PipelineConfig{}, err
 	}
 
 	if cfg.Name == "" {

@@ -26,3 +26,25 @@ services:
     environment:
       SERVICES: sqs
       DEFAULT_REGION: us-east-1
+
+  redis:
+    image: redis:7-alpine
+    container_name: msgbridge-redis
+    profiles: ["extras"]
+    ports:
+      - "6379:6379"
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: msgbridge-rabbitmq
+    profiles: ["extras"]
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+
+  nats:
+    image: nats:2-alpine
+    container_name: msgbridge-nats
+    profiles: ["extras"]
+    ports:
+      - "4222:4222"

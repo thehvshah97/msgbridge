@@ -1,0 +1,20 @@
+name: redis-to-rabbitmq
+source:
+  type: redis
+  config:
+    addr: localhost:6379
+    stream: orders
+    group: msgbridge-orders
+    consumer: worker-1
+sink:
+  type: rabbitmq
+  config:
+    url: amqp://guest:guest@localhost:5672/
+    routing_key: orders
+    declare_queue: true
+    durable: true
+    persistent: true
+retry:
+  max_attempts: 3
+  initial_delay: 200ms
+  max_delay: 5s

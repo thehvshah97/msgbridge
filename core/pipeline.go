@@ -36,6 +36,7 @@ type Pipeline struct {
 	BufferSize      int
 	ShutdownTimeout time.Duration
 	Logger          *slog.Logger
+	Metrics         Metrics
 
 	// randFloat64 allows deterministic jitter in tests; defaults to math/rand/v2.Float64.
 	randFloat64 func() float64
@@ -181,6 +182,10 @@ func (p *Pipeline) Run(ctx context.Context) error {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	metrics := p.Metrics
+	if metrics == nil {
+		metrics = NoopMetrics{}
+	}
 
 	concurrency := max(p.Concurrency, 1)
 	batchSize := max(p.Batch.Size, 1)
@@ -287,13 +292,13 @@ func (p *Pipeline) Run(ctx context.Context) error {
 						msg.Complete(err)
 						continue
 					}
-					if err := p.processMessage(workCtx, msg, retry, logger, &processed, &dlqed, &failed); err != nil {
+					if err := p.processMessage(workCtx, msg, retry, logger, metrics, &processed, &dlqed, &failed); err != nil {
 						setFatalErr(err)
 					}
 				}
 				return
 			}
-			p.runBatchWorker(workCtx, jobs, batchSize, flushInterval, retry, logger, getFatalErr, setFatalErr, &processed, &dlqed, &failed)
+			p.runBatchWorker(workCtx, jobs, batchSize, flushInterval, retry, logger, metrics, getFatalErr, setFatalErr, &processed, &dlqed, &failed)
 		}()
 	}
 
@@ -342,17 +347,24 @@ func (p *Pipeline) processMessage(
 	msg Message,
 	retry resolvedRetry,
 	logger *slog.Logger,
+	metrics Metrics,
 	processed, dlqed, failed *atomic.Int64,
 ) error {
-	attempts, err := p.handleWithRetry(ctx, msg, retry, logger)
+	start := time.Now()
+	defer func() {
+		metrics.ObserveDuration(p.Name, time.Since(start))
+	}()
+
+	attempts, err := p.handleWithRetry(ctx, msg, retry, logger, metrics)
 	if err == nil {
 		msg.Complete(nil)
 		processed.Add(1)
+		metrics.IncProcessed(p.Name)
 		return nil
 	}
 
 	// If drain timed out mid-retry or mid-write, nack so the source redelivers.
-	return p.failOrigin(ctx, msg, attempts, err, logger, dlqed, failed)
+	return p.failOrigin(ctx, msg, attempts, err, logger, metrics, dlqed, failed)
 }
 
 func (p *Pipeline) failOrigin(
@@ -361,10 +373,12 @@ func (p *Pipeline) failOrigin(
 	attempts int,
 	err error,
 	logger *slog.Logger,
+	metrics Metrics,
 	dlqed, failed *atomic.Int64,
 ) error {
 	if ctx.Err() != nil {
 		failed.Add(1)
+		metrics.IncFailed(p.Name)
 		msg.Complete(ctx.Err())
 		logger.Warn("message interrupted by shutdown timeout", "id", msg.ID, "attempts", attempts, "err", err)
 		return fmt.Errorf("shutdown drain interrupted message %q: %w", msg.ID, ctx.Err())
@@ -383,18 +397,21 @@ func (p *Pipeline) failOrigin(
 		if dlqErr := p.DLQ.Write(ctx, dlqMsg); dlqErr != nil {
 			combined := fmt.Errorf("dlq write failed (original error: %w): %w", err, dlqErr)
 			failed.Add(1)
+			metrics.IncFailed(p.Name)
 			msg.Complete(combined)
 			logger.Error("message failed and dlq write failed", "id", msg.ID, "attempts", attempts, "err", combined)
 			return combined
 		}
 
 		dlqed.Add(1)
+		metrics.IncDLQ(p.Name)
 		logger.Warn("message sent to dlq", "id", msg.ID, "attempts", attempts, "err", err)
 		msg.Complete(nil)
 		return nil
 	}
 
 	failed.Add(1)
+	metrics.IncFailed(p.Name)
 	msg.Complete(err)
 	logger.Error("message failed", "id", msg.ID, "attempts", attempts, "err", err)
 	return err
@@ -407,6 +424,7 @@ func (p *Pipeline) runBatchWorker(
 	flushInterval time.Duration,
 	retry resolvedRetry,
 	logger *slog.Logger,
+	metrics Metrics,
 	getFatalErr func() error,
 	setFatalErr func(error),
 	processed, dlqed, failed *atomic.Int64,
@@ -483,7 +501,7 @@ func (p *Pipeline) runBatchWorker(
 		}
 		stopAndDrainTimer()
 
-		if err := p.processBatch(ctx, batch, retry, logger, processed, dlqed, failed); err != nil {
+		if err := p.processBatch(ctx, batch, retry, logger, metrics, processed, dlqed, failed); err != nil {
 			setFatalErr(err)
 			drainJobs(err)
 			return
@@ -503,8 +521,15 @@ func (p *Pipeline) processBatch(
 	batch []Message,
 	retry resolvedRetry,
 	logger *slog.Logger,
+	metrics Metrics,
 	processed, dlqed, failed *atomic.Int64,
 ) error {
+	start := time.Now()
+	metrics.ObserveBatchSize(p.Name, len(batch))
+	defer func() {
+		metrics.ObserveDuration(p.Name, time.Since(start))
+	}()
+
 	pending := make([]pendingBatchItem, 0, len(batch))
 	remaining := make([]int, len(batch))
 	finalized := make([]bool, len(batch))
@@ -515,16 +540,17 @@ func (p *Pipeline) processBatch(
 			if !finalized[i] {
 				finalized[i] = true
 				failed.Add(1)
+				metrics.IncFailed(p.Name)
 				m.Complete(err)
 			}
 		}
 	}
 
 	for i, origin := range batch {
-		out, attempts, err := p.applyTransformsWithRetry(ctx, origin, retry, logger)
+		out, attempts, err := p.applyTransformsWithRetry(ctx, origin, retry, logger, metrics)
 		if err != nil {
 			finalized[i] = true
-			if fatal := p.failOrigin(ctx, origin, attempts, err, logger, dlqed, failed); fatal != nil {
+			if fatal := p.failOrigin(ctx, origin, attempts, err, logger, metrics, dlqed, failed); fatal != nil {
 				firstFatal = fatal
 				nackUnfinalized(fatal)
 				return firstFatal
@@ -535,6 +561,7 @@ func (p *Pipeline) processBatch(
 			finalized[i] = true
 			origin.Complete(nil)
 			processed.Add(1)
+			metrics.IncProcessed(p.Name)
 			continue
 		}
 		remaining[i] = len(out)
@@ -561,6 +588,7 @@ func (p *Pipeline) processBatch(
 					finalized[item.originIdx] = true
 					batch[item.originIdx].Complete(nil)
 					processed.Add(1)
+					metrics.IncProcessed(p.Name)
 				}
 			}
 			return nil
@@ -582,6 +610,7 @@ func (p *Pipeline) processBatch(
 					finalized[item.originIdx] = true
 					batch[item.originIdx].Complete(nil)
 					processed.Add(1)
+					metrics.IncProcessed(p.Name)
 				}
 				continue
 			}
@@ -598,6 +627,7 @@ func (p *Pipeline) processBatch(
 			break
 		}
 
+		metrics.IncRetried(p.Name)
 		delay := backoffDelay(attempt, retry.initialDelay, retry.maxDelay, retry.randFloat64)
 		logger.Warn("batch write failed, retrying failed items",
 			"failed_count", len(pending),
@@ -626,7 +656,7 @@ finalize:
 			continue
 		}
 		finalized[item.originIdx] = true
-		if fatal := p.failOrigin(ctx, batch[item.originIdx], item.attempts, item.lastErr, logger, dlqed, failed); fatal != nil {
+		if fatal := p.failOrigin(ctx, batch[item.originIdx], item.attempts, item.lastErr, logger, metrics, dlqed, failed); fatal != nil {
 			if firstFatal == nil {
 				firstFatal = fatal
 			}
@@ -635,7 +665,7 @@ finalize:
 	return firstFatal
 }
 
-func (p *Pipeline) applyTransformsWithRetry(ctx context.Context, msg Message, retry resolvedRetry, logger *slog.Logger) ([]Message, int, error) {
+func (p *Pipeline) applyTransformsWithRetry(ctx context.Context, msg Message, retry resolvedRetry, logger *slog.Logger, metrics Metrics) ([]Message, int, error) {
 	if len(p.Transforms) == 0 {
 		return []Message{msg.Clone()}, 1, nil
 	}
@@ -649,6 +679,7 @@ func (p *Pipeline) applyTransformsWithRetry(ctx context.Context, msg Message, re
 		if ctx.Err() != nil || attempt == retry.maxAttempts {
 			return nil, attempt, lastErr
 		}
+		metrics.IncRetried(p.Name)
 		delay := backoffDelay(attempt, retry.initialDelay, retry.maxDelay, retry.randFloat64)
 		logger.Warn("transform attempt failed, retrying",
 			"id", msg.ID,
@@ -686,7 +717,7 @@ func writeBatchWithFallback(ctx context.Context, sink Sink, msgs []Message) erro
 	return &BatchError{Errors: batchErrs}
 }
 
-func (p *Pipeline) handleWithRetry(ctx context.Context, msg Message, retry resolvedRetry, logger *slog.Logger) (int, error) {
+func (p *Pipeline) handleWithRetry(ctx context.Context, msg Message, retry resolvedRetry, logger *slog.Logger, metrics Metrics) (int, error) {
 	var lastErr error
 	for attempt := 1; attempt <= retry.maxAttempts; attempt++ {
 		// Clone per attempt so a mutating transform never corrupts retries or DLQ payloads.
@@ -701,6 +732,7 @@ func (p *Pipeline) handleWithRetry(ctx context.Context, msg Message, retry resol
 			return attempt, lastErr
 		}
 
+		metrics.IncRetried(p.Name)
 		delay := backoffDelay(attempt, retry.initialDelay, retry.maxDelay, retry.randFloat64)
 		logger.Warn("message attempt failed, retrying",
 			"id", msg.ID,

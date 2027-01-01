@@ -13,26 +13,38 @@ Instead of writing N×M integrations (`Kafka -> SQS`, `Kafka -> RabbitMQ`, ...),
 
 ```text
 msgbridge/
-├── cmd/bridge/              # CLI entrypoint: loads config, registers plugins, runs pipeline
+├── cmd/
+│   ├── bridge/              # CLI entrypoint: loads JSON/YAML config, registers plugins, runs pipeline
+│   └── replay/              # Local web UI + HTTP API for inspecting and replaying DLQ JSONL files
+├── configloader/            # YAML (.yaml/.yml) + JSON pipeline config loader (keeps core zero-dep)
 ├── core/                    # Zero broker dependencies
 │   ├── message.go           # Canonical Message envelope + AckFunc
-│   ├── interfaces.go        # Source, Sink, Transform contracts
+│   ├── interfaces.go        # Source, Sink, BatchSink, Transform contracts
+│   ├── metrics.go           # Zero-dep Metrics hook interface + NoopMetrics
+│   ├── batch.go             # BatchError for partial batch failures
+│   ├── fanout.go            # Multi-sink FanoutSink with header-based routing
 │   ├── registry.go          # Name -> factory registry
-│   ├── config.go            # JSON pipeline config loader
-│   ├── pipeline.go          # Runner loop + ack propagation
+│   ├── config.go            # JSON pipeline config loader + validation
+│   ├── pipeline.go          # Runner loop, retries, DLQ, batching, drain, metrics
 │   └── pipeline_test.go     # Unit tests
 ├── connectors/
 │   ├── stdin/               # Read lines from stdin
 │   ├── stdout/              # Write messages to stdout ("raw" or "json")
 │   ├── file/                # Read/append files (raw lines or JSONL envelope)
 │   ├── kafka/               # Kafka Source & Sink (franz-go, manual offset commit on Ack)
-│   └── sqs/                 # SQS Source & Sink (AWS SDK v2, LocalStack support, Delete on Ack)
+│   ├── sqs/                 # SQS Source & Sink (AWS SDK v2, LocalStack support, SendMessageBatch)
+│   ├── redisstreams/        # Redis Streams Source & Sink (go-redis, consumer groups, XAck on Ack)
+│   ├── rabbitmq/            # RabbitMQ Source & Sink (amqp091-go, manual Ack/Nack requeue)
+│   └── nats/                # NATS Source & Sink (nats.go, queue groups, header propagation)
+├── observability/
+│   └── prometheus/          # Prometheus core.Metrics recorder + /metrics & /healthz server
+├── replay/                  # DLQ JSONL loader + replay web UI/API
 ├── transforms/
 │   ├── contains/            # Starter filter keeping messages matching a substring
 │   ├── jsonremap/           # JSON field remapping, static set, drop, header/key extraction
 │   └── route/               # Header/field-based routing label assignment
-├── examples/                # Runnable pipeline configs
-└── docker-compose.yml       # Local Kafka (KRaft) + LocalStack (SQS)
+├── examples/                # Runnable JSON & YAML pipeline configs
+└── docker-compose.yml       # Local Kafka + LocalStack (+ Redis/RabbitMQ/NATS via --profile extras)
 ```
 
 ## Quickstart (Local Terminal)
@@ -117,6 +129,27 @@ printf '{"id":1,"status":"paid","amount":49}\n{"id":2,"status":"failed","amount"
   | go run ./cmd/bridge -config examples/stdin-remap-route-fanout.json
 ```
 
+## Phase 5: Extras (Redis Streams, RabbitMQ, NATS, YAML, Prometheus, Replay UI)
+
+- **New connectors (`core` stays zero-dependency):**
+  - `redis` (`connectors/redisstreams`): Redis Streams source/sink with consumer groups (`XReadGroup`, `XAck` on `Ack(nil)`), `XAdd` with optional `max_len`, and `BatchSink`.
+  - `rabbitmq` (`connectors/rabbitmq`): RabbitMQ source/sink with manual `Ack`/`Nack(requeue)` propagation, optional queue declaration, and persistent delivery.
+  - `nats` (`connectors/nats`): NATS source/sink with optional `queue_group` and header/key/ID propagation.
+- **YAML configs (`configloader/`):** Pass `.yaml`/`.yml` or `.json` files to `-config` (see [examples/stdin-to-stdout.yaml](examples/stdin-to-stdout.yaml), [examples/redis-to-rabbitmq.yaml](examples/redis-to-rabbitmq.yaml), [examples/nats-to-stdout.yaml](examples/nats-to-stdout.yaml)).
+- **Prometheus metrics (`observability/prometheus/`):** Pass `-metrics-addr :9090` to expose `/metrics` and `/healthz` (`msgbridge_messages_processed_total`, `msgbridge_messages_dlq_total`, `msgbridge_messages_failed_total`, `msgbridge_messages_retried_total`, `msgbridge_message_duration_seconds`, `msgbridge_batch_size`).
+- **DLQ Replay UI (`cmd/replay/` + `replay/`):** Inspect, filter, and replay JSONL DLQ messages to any registered sink (stripping `dlq.*` headers by default):
+
+```bash
+# Start optional Phase 5 brokers (Redis, RabbitMQ, NATS)
+docker compose --profile extras up -d
+
+# Run a YAML pipeline with Prometheus metrics enabled
+printf "hello\n" | go run ./cmd/bridge -config examples/stdin-to-stdout.yaml -metrics-addr :9090
+
+# Launch the DLQ replay web UI at http://127.0.0.1:8080
+go run ./cmd/replay -dlq output/orders-dlq.jsonl -config examples/kafka-to-sqs.json -addr 127.0.0.1:8080
+```
+
 ## How Ack Propagation Works
 
 - **Kafka source:** Auto-commit is disabled. Offsets are committed only when `Ack(nil)` is called after the Sink confirms delivery.
@@ -179,4 +212,4 @@ git push origin v0.1.0
 - [x] **Phase 2:** Real broker pair — Kafka source/sink + SQS source/sink + Docker Compose (Kafka KRaft + LocalStack)
 - [x] **Phase 3:** Reliability — retries with exponential backoff, dead-letter queue (DLQ), bounded concurrency, graceful drain
 - [x] **Phase 4:** Transforms & throughput — JSON remap/routing, fan-out to multiple sinks, batching (`SendMessageBatch`)
-- [ ] **Phase 5:** Extras — RabbitMQ / Redis Streams / NATS, YAML configs, Prometheus/OTel metrics, replay UI
+- [x] **Phase 5:** Extras — RabbitMQ / Redis Streams / NATS, YAML configs, Prometheus/OTel metrics, replay UI
