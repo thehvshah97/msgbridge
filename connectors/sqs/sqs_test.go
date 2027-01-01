@@ -14,9 +14,11 @@ import (
 )
 
 type fakeSQSClient struct {
-	sent    []*awssqs.SendMessageInput
-	deleted []*awssqs.DeleteMessageInput
-	toRecv  []types.Message
+	sent       []*awssqs.SendMessageInput
+	sentBatch  []*awssqs.SendMessageBatchInput
+	batchFn    func(params *awssqs.SendMessageBatchInput) (*awssqs.SendMessageBatchOutput, error)
+	deleted    []*awssqs.DeleteMessageInput
+	toRecv     []types.Message
 }
 
 func (f *fakeSQSClient) ReceiveMessage(_ context.Context, _ *awssqs.ReceiveMessageInput, _ ...func(*awssqs.Options)) (*awssqs.ReceiveMessageOutput, error) {
@@ -33,6 +35,14 @@ func (f *fakeSQSClient) DeleteMessage(_ context.Context, params *awssqs.DeleteMe
 func (f *fakeSQSClient) SendMessage(_ context.Context, params *awssqs.SendMessageInput, _ ...func(*awssqs.Options)) (*awssqs.SendMessageOutput, error) {
 	f.sent = append(f.sent, params)
 	return &awssqs.SendMessageOutput{}, nil
+}
+
+func (f *fakeSQSClient) SendMessageBatch(_ context.Context, params *awssqs.SendMessageBatchInput, _ ...func(*awssqs.Options)) (*awssqs.SendMessageBatchOutput, error) {
+	f.sentBatch = append(f.sentBatch, params)
+	if f.batchFn != nil {
+		return f.batchFn(params)
+	}
+	return &awssqs.SendMessageBatchOutput{}, nil
 }
 
 func TestParseConfigs(t *testing.T) {
@@ -129,5 +139,73 @@ func TestSinkWriteStandardAndFIFO(t *testing.T) {
 	}
 	if len(in.MessageAttributes) != 1 || aws.ToString(in.MessageAttributes["source"].StringValue) != "kafka" {
 		t.Fatalf("unexpected message attributes: %+v", in.MessageAttributes)
+	}
+}
+
+func TestSinkWriteBatchChunksAndReportsPartialFailures(t *testing.T) {
+	fc := &fakeSQSClient{
+		batchFn: func(params *awssqs.SendMessageBatchInput) (*awssqs.SendMessageBatchOutput, error) {
+			out := &awssqs.SendMessageBatchOutput{}
+			for _, e := range params.Entries {
+				if aws.ToString(e.Id) == "2" || aws.ToString(e.Id) == "11" {
+					out.Failed = append(out.Failed, types.BatchResultErrorEntry{
+						Id:      e.Id,
+						Code:    aws.String("InternalError"),
+						Message: aws.String("retry me"),
+					})
+				} else {
+					out.Successful = append(out.Successful, types.SendMessageBatchResultEntry{Id: e.Id})
+				}
+			}
+			return out, nil
+		},
+	}
+	sink := &Sink{
+		client:   fc,
+		queueURL: "http://localhost:4566/000000000000/orders",
+	}
+
+	msgs := make([]core.Message, 12)
+	for i := range msgs {
+		msgs[i] = core.NewMessage("test", []byte(`{"n":1}`), nil)
+	}
+
+	err := sink.WriteBatch(context.Background(), msgs)
+	if len(fc.sentBatch) != 2 {
+		t.Fatalf("expected 2 SendMessageBatch calls (10+2), got %d", len(fc.sentBatch))
+	}
+	if len(fc.sentBatch[0].Entries) != 10 || len(fc.sentBatch[1].Entries) != 2 {
+		t.Fatalf("unexpected chunk sizes: %d, %d", len(fc.sentBatch[0].Entries), len(fc.sentBatch[1].Entries))
+	}
+
+	var be *core.BatchError
+	if !errors.As(err, &be) {
+		t.Fatalf("expected *core.BatchError, got %T (%v)", err, err)
+	}
+	if len(be.Errors) != 2 || be.Errors[2] == nil || be.Errors[11] == nil {
+		t.Fatalf("expected failures for indices 2 and 11, got %v", be.Errors)
+	}
+}
+
+func TestSinkWriteBatchFIFOMissingGroupIDOnlyFailsBadEntry(t *testing.T) {
+	fc := &fakeSQSClient{}
+	sink := &Sink{
+		client:   fc,
+		queueURL: "http://localhost:4566/000000000000/orders.fifo",
+		isFIFO:   true,
+	}
+
+	good := core.NewMessage("test", []byte("ok"), nil)
+	good.ID = "id-1"
+	good.Key = "grp-1"
+	bad := core.NewMessage("test", []byte("no-group"), nil)
+
+	err := sink.WriteBatch(context.Background(), []core.Message{good, bad})
+	if len(fc.sentBatch) != 1 || len(fc.sentBatch[0].Entries) != 1 {
+		t.Fatalf("expected 1 valid entry sent, got %+v", fc.sentBatch)
+	}
+	var be *core.BatchError
+	if !errors.As(err, &be) || len(be.Errors) != 1 || be.Errors[1] == nil {
+		t.Fatalf("expected *core.BatchError for index 1, got %v", err)
 	}
 }

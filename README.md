@@ -28,7 +28,9 @@ msgbridge/
 │   ├── kafka/               # Kafka Source & Sink (franz-go, manual offset commit on Ack)
 │   └── sqs/                 # SQS Source & Sink (AWS SDK v2, LocalStack support, Delete on Ack)
 ├── transforms/
-│   └── contains/            # Starter filter keeping messages matching a substring
+│   ├── contains/            # Starter filter keeping messages matching a substring
+│   ├── jsonremap/           # JSON field remapping, static set, drop, header/key extraction
+│   └── route/               # Header/field-based routing label assignment
 ├── examples/                # Runnable pipeline configs
 └── docker-compose.yml       # Local Kafka (KRaft) + LocalStack (SQS)
 ```
@@ -100,6 +102,21 @@ See [examples/kafka-to-sqs-reliable.json](examples/kafka-to-sqs-reliable.json):
 - **Bounded concurrency:** A shared worker pool processes up to `concurrency` messages concurrently with a bounded `buffer_size` queue (no ordering guarantee when `concurrency > 1`). The `file` and `stdout` sinks synchronize concurrent writes with a mutex.
 - **Graceful drain:** On `SIGINT`/`SIGTERM`, reading stops immediately while in-flight workers continue finishing transforms, retries, sink/DLQ writes, and acks up to `shutdown_timeout`. If the drain timeout expires, remaining in-flight messages are nacked for redelivery.
 
+## Phase 4: Transforms & Throughput (JSON Remap, Routing, Fan-out, Batching)
+
+See [examples/stdin-remap-route-fanout.json](examples/stdin-remap-route-fanout.json) and [examples/kafka-to-sqs-batched.json](examples/kafka-to-sqs-batched.json).
+
+- **`json_remap` transform:** Remaps dotted JSON fields (`fields`), injects static fields (`set`), removes fields (`drop`), promotes fields to `msg.Headers` (`headers`) or `msg.Key` (`key`), and optionally preserves unmapped input fields (`keep_unmapped`). Uses `json.Number` to keep large integer IDs exact.
+- **`route` transform:** Inspects a JSON field (`field`) or existing header (`source_header`), applies `rules`, and writes the matched label to `header` (default `"route"`), with optional `default` fallback or `drop_unmatched: true`.
+- **Fan-out & conditional routing (`sinks`):** Use `sinks` instead of `sink` in `PipelineConfig` to deliver messages to multiple sinks concurrently. Omit `when` to broadcast to a sink, or set `"when": { "route": "billing" }` to match headers (AND semantics).
+- **Micro-batching (`batch`):** Set `"batch": { "size": 10, "flush_interval": "100ms" }` to group messages before calling `core.BatchSink.WriteBatch`. Implemented by both the SQS sink (`SendMessageBatch`, auto-chunked at SQS's 10-message limit) and the Kafka sink (`ProduceSync`), with partial-failure tracking via `*core.BatchError` so succeeded messages are acked immediately and only failed entries are retried or DLQ'd.
+
+```bash
+# Try JSON remap + routing + fan-out locally (no Docker required)
+printf '{"id":1,"status":"paid","amount":49}\n{"id":2,"status":"failed","amount":12}\n' \
+  | go run ./cmd/bridge -config examples/stdin-remap-route-fanout.json
+```
+
 ## How Ack Propagation Works
 
 - **Kafka source:** Auto-commit is disabled. Offsets are committed only when `Ack(nil)` is called after the Sink confirms delivery.
@@ -161,5 +178,5 @@ git push origin v0.1.0
 - [x] **Phase 1:** Core contracts, registry, pipeline runner, `stdin`/`stdout`/`file`, starter filter transform
 - [x] **Phase 2:** Real broker pair — Kafka source/sink + SQS source/sink + Docker Compose (Kafka KRaft + LocalStack)
 - [x] **Phase 3:** Reliability — retries with exponential backoff, dead-letter queue (DLQ), bounded concurrency, graceful drain
-- [ ] **Phase 4:** Transforms & throughput — JSON remap/routing, fan-out to multiple sinks, batching (`SendMessageBatch`)
+- [x] **Phase 4:** Transforms & throughput — JSON remap/routing, fan-out to multiple sinks, batching (`SendMessageBatch`)
 - [ ] **Phase 5:** Extras — RabbitMQ / Redis Streams / NATS, YAML configs, Prometheus/OTel metrics, replay UI

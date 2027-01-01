@@ -1,0 +1,53 @@
+{
+  "name": "stdin-remap-route-fanout",
+  "source": {
+    "type": "stdin"
+  },
+  "transforms": [
+    {
+      "type": "json_remap",
+      "config": {
+        "fields": {
+          "order_id": "id",
+          "status": "status",
+          "total": "amount"
+        },
+        "set": {
+          "schema_version": 2
+        },
+        "key": "id"
+      }
+    },
+    {
+      "type": "route",
+      "config": {
+        "field": "status",
+        "header": "route",
+        "rules": {
+          "paid": "billing",
+          "failed": "alerts"
+        },
+        "default": "archive"
+      }
+    }
+  ],
+  "sinks": [
+    {
+      "name": "billing-file",
+      "type": "file",
+      "when": { "route": "billing" },
+      "config": { "path": "output/billing.jsonl", "format": "json" }
+    },
+    {
+      "name": "alerts-stdout",
+      "type": "stdout",
+      "when": { "route": "alerts" },
+      "config": { "format": "json" }
+    },
+    {
+      "name": "audit-all",
+      "type": "file",
+      "config": { "path": "output/audit.jsonl", "format": "json" }
+    }
+  ]
+}

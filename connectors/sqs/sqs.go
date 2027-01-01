@@ -22,6 +22,7 @@ const (
 	defaultRegion   = "us-east-1"
 	deleteTimeout   = 5 * time.Second
 	maxSQSAttrs     = 10
+	maxSQSBatchSize = 10
 	defaultWaitSecs = 10
 	defaultMaxMsgs  = 10
 )
@@ -50,6 +51,7 @@ type clientAPI interface {
 	ReceiveMessage(ctx context.Context, params *awssqs.ReceiveMessageInput, optFns ...func(*awssqs.Options)) (*awssqs.ReceiveMessageOutput, error)
 	DeleteMessage(ctx context.Context, params *awssqs.DeleteMessageInput, optFns ...func(*awssqs.Options)) (*awssqs.DeleteMessageOutput, error)
 	SendMessage(ctx context.Context, params *awssqs.SendMessageInput, optFns ...func(*awssqs.Options)) (*awssqs.SendMessageOutput, error)
+	SendMessageBatch(ctx context.Context, params *awssqs.SendMessageBatchInput, optFns ...func(*awssqs.Options)) (*awssqs.SendMessageBatchOutput, error)
 }
 
 func parseSourceConfig(raw json.RawMessage) (SourceConfig, error) {
@@ -238,12 +240,15 @@ func (s *Source) Close() error {
 }
 
 // Sink sends core.Message values to an SQS queue.
+// It implements core.BatchSink using SQS SendMessageBatch (chunked at 10 messages).
 type Sink struct {
 	client         clientAPI
 	queueURL       string
 	messageGroupID string
 	isFIFO         bool
 }
+
+var _ core.BatchSink = (*Sink)(nil)
 
 // NewSink creates an SQS Sink from raw JSON config.
 func NewSink(raw json.RawMessage) (core.Sink, error) {
@@ -265,47 +270,131 @@ func NewSink(raw json.RawMessage) (core.Sink, error) {
 	}, nil
 }
 
+func (s *Sink) buildMessageAttributes(headers map[string]string) map[string]types.MessageAttributeValue {
+	if len(headers) == 0 {
+		return nil
+	}
+	attrs := make(map[string]types.MessageAttributeValue)
+	for k, v := range headers {
+		// SQS rejects empty string attribute values and caps attributes at 10 per message.
+		if v == "" || len(attrs) >= maxSQSAttrs {
+			continue
+		}
+		attrs[k] = types.MessageAttributeValue{
+			DataType:    aws.String("String"),
+			StringValue: aws.String(v),
+		}
+	}
+	if len(attrs) == 0 {
+		return nil
+	}
+	return attrs
+}
+
+func (s *Sink) buildFIFOParams(msg core.Message) (groupID, dedupID string, err error) {
+	if !s.isFIFO {
+		return "", "", nil
+	}
+	groupID = msg.Key
+	if groupID == "" {
+		groupID = s.messageGroupID
+	}
+	if groupID == "" {
+		return "", "", fmt.Errorf("sqs fifo queue %q requires msg.Key or message_group_id config", s.queueURL)
+	}
+	return groupID, msg.ID, nil
+}
+
 func (s *Sink) Write(ctx context.Context, msg core.Message) error {
 	input := &awssqs.SendMessageInput{
-		QueueUrl:    aws.String(s.queueURL),
-		MessageBody: aws.String(string(msg.Payload)),
+		QueueUrl:          aws.String(s.queueURL),
+		MessageBody:       aws.String(string(msg.Payload)),
+		MessageAttributes: s.buildMessageAttributes(msg.Headers),
 	}
 
-	if len(msg.Headers) > 0 {
-		attrs := make(map[string]types.MessageAttributeValue)
-		for k, v := range msg.Headers {
-			// SQS rejects empty string attribute values and caps attributes at 10 per message.
-			if v == "" || len(attrs) >= maxSQSAttrs {
-				continue
-			}
-			attrs[k] = types.MessageAttributeValue{
-				DataType:    aws.String("String"),
-				StringValue: aws.String(v),
-			}
-		}
-		if len(attrs) > 0 {
-			input.MessageAttributes = attrs
-		}
+	groupID, dedupID, err := s.buildFIFOParams(msg)
+	if err != nil {
+		return err
 	}
-
-	if s.isFIFO {
-		groupID := msg.Key
-		if groupID == "" {
-			groupID = s.messageGroupID
-		}
-		if groupID == "" {
-			return fmt.Errorf("sqs fifo queue %q requires msg.Key or message_group_id config", s.queueURL)
-		}
+	if groupID != "" {
 		input.MessageGroupId = aws.String(groupID)
-		if msg.ID != "" {
-			input.MessageDeduplicationId = aws.String(msg.ID)
-		}
+	}
+	if dedupID != "" {
+		input.MessageDeduplicationId = aws.String(dedupID)
 	}
 
 	if _, err := s.client.SendMessage(ctx, input); err != nil {
 		return fmt.Errorf("sqs send to %q: %w", s.queueURL, err)
 	}
 	return nil
+}
+
+// WriteBatch sends msgs using SQS SendMessageBatch in chunks of up to 10 entries.
+// Any entry-level or chunk-level failures are returned in a *core.BatchError keyed
+// by the original index in msgs so succeeded messages are not retried.
+func (s *Sink) WriteBatch(ctx context.Context, msgs []core.Message) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+
+	batchErrs := make(map[int]error)
+	for start := 0; start < len(msgs); start += maxSQSBatchSize {
+		end := min(start+maxSQSBatchSize, len(msgs))
+		entries := make([]types.SendMessageBatchRequestEntry, 0, end-start)
+		origIdxs := make([]int, 0, end-start)
+
+		for i := start; i < end; i++ {
+			msg := msgs[i]
+			groupID, dedupID, err := s.buildFIFOParams(msg)
+			if err != nil {
+				batchErrs[i] = err
+				continue
+			}
+
+			entry := types.SendMessageBatchRequestEntry{
+				Id:                aws.String(strconv.Itoa(i)),
+				MessageBody:       aws.String(string(msg.Payload)),
+				MessageAttributes: s.buildMessageAttributes(msg.Headers),
+			}
+			if groupID != "" {
+				entry.MessageGroupId = aws.String(groupID)
+			}
+			if dedupID != "" {
+				entry.MessageDeduplicationId = aws.String(dedupID)
+			}
+			entries = append(entries, entry)
+			origIdxs = append(origIdxs, i)
+		}
+
+		if len(entries) == 0 {
+			continue
+		}
+
+		resp, err := s.client.SendMessageBatch(ctx, &awssqs.SendMessageBatchInput{
+			QueueUrl: aws.String(s.queueURL),
+			Entries:  entries,
+		})
+		if err != nil {
+			wrapped := fmt.Errorf("sqs batch send to %q: %w", s.queueURL, err)
+			for _, idx := range origIdxs {
+				batchErrs[idx] = wrapped
+			}
+			continue
+		}
+
+		for _, f := range resp.Failed {
+			idx, parseErr := strconv.Atoi(aws.ToString(f.Id))
+			if parseErr != nil || idx < start || idx >= end {
+				continue
+			}
+			batchErrs[idx] = fmt.Errorf("sqs batch send to %q [%s]: %s", s.queueURL, aws.ToString(f.Code), aws.ToString(f.Message))
+		}
+	}
+
+	if len(batchErrs) == 0 {
+		return nil
+	}
+	return &core.BatchError{Errors: batchErrs}
 }
 
 func (s *Sink) Close() error {

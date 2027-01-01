@@ -38,21 +38,39 @@ type RetryConfig struct {
 	MaxDelay     Duration `json:"max_delay,omitempty"`
 }
 
+// BatchConfig configures optional micro-batching before writing to a BatchSink.
+type BatchConfig struct {
+	Size          int      `json:"size,omitempty"`
+	FlushInterval Duration `json:"flush_interval,omitempty"`
+}
+
+// NamedSinkConfig represents one sink entry in a multi-sink fan-out pipeline.
+// When When is empty, the sink receives every message (broadcast fan-out).
+// When When is set, the sink receives only messages whose Headers match all key/value pairs.
+type NamedSinkConfig struct {
+	Name   string            `json:"name,omitempty"`
+	Type   string            `json:"type"`
+	When   map[string]string `json:"when,omitempty"`
+	Config json.RawMessage   `json:"config,omitempty"`
+}
+
 // ComponentConfig represents one plugin block in a pipeline configuration.
 type ComponentConfig struct {
 	Type   string          `json:"type"`
 	Config json.RawMessage `json:"config,omitempty"`
 }
 
-// PipelineConfig defines a single Source -> Transforms -> Sink flow, with
-// optional reliability settings for retries, DLQ, bounded concurrency, and graceful drain.
+// PipelineConfig defines a Source -> Transforms -> Sink (or fan-out Sinks) flow,
+// with optional reliability and batching settings.
 type PipelineConfig struct {
 	Name            string            `json:"name"`
 	Source          ComponentConfig   `json:"source"`
 	Transforms      []ComponentConfig `json:"transforms,omitempty"`
-	Sink            ComponentConfig   `json:"sink"`
+	Sink            ComponentConfig   `json:"sink,omitempty"`
+	Sinks           []NamedSinkConfig `json:"sinks,omitempty"`
 	DLQ             *ComponentConfig  `json:"dlq,omitempty"`
 	Retry           RetryConfig       `json:"retry,omitempty"`
+	Batch           BatchConfig       `json:"batch,omitempty"`
 	Concurrency     int               `json:"concurrency,omitempty"`
 	BufferSize      int               `json:"buffer_size,omitempty"`
 	ShutdownTimeout Duration          `json:"shutdown_timeout,omitempty"`
@@ -81,13 +99,30 @@ func LoadPipelineConfig(path string) (PipelineConfig, error) {
 	return cfg, nil
 }
 
-// Validate checks required fields and Phase 3 reliability constraints.
+// Validate checks required fields and reliability/batching constraints.
 func (c PipelineConfig) Validate() error {
 	if c.Source.Type == "" {
 		return fmt.Errorf("pipeline %q: source.type is required", c.Name)
 	}
-	if c.Sink.Type == "" {
-		return fmt.Errorf("pipeline %q: sink.type is required", c.Name)
+	hasSink := c.Sink.Type != ""
+	hasSinks := len(c.Sinks) > 0
+	if !hasSink && !hasSinks {
+		return fmt.Errorf("pipeline %q: sink or sinks is required", c.Name)
+	}
+	if hasSink && hasSinks {
+		return fmt.Errorf("pipeline %q: specify either sink or sinks, not both", c.Name)
+	}
+	seenNames := make(map[string]bool, len(c.Sinks))
+	for i, s := range c.Sinks {
+		if s.Type == "" {
+			return fmt.Errorf("pipeline %q: sinks[%d].type is required", c.Name, i)
+		}
+		if s.Name != "" {
+			if seenNames[s.Name] {
+				return fmt.Errorf("pipeline %q: duplicate sink name %q", c.Name, s.Name)
+			}
+			seenNames[s.Name] = true
+		}
 	}
 	if c.DLQ != nil && c.DLQ.Type == "" {
 		return fmt.Errorf("pipeline %q: dlq.type is required when dlq is set", c.Name)
@@ -103,6 +138,12 @@ func (c PipelineConfig) Validate() error {
 	}
 	if c.Retry.InitialDelay > 0 && c.Retry.MaxDelay > 0 && c.Retry.MaxDelay < c.Retry.InitialDelay {
 		return fmt.Errorf("pipeline %q: retry.max_delay must be >= retry.initial_delay", c.Name)
+	}
+	if c.Batch.Size < 0 {
+		return fmt.Errorf("pipeline %q: batch.size must be >= 0", c.Name)
+	}
+	if c.Batch.FlushInterval < 0 {
+		return fmt.Errorf("pipeline %q: batch.flush_interval must be >= 0", c.Name)
 	}
 	if c.Concurrency < 0 {
 		return fmt.Errorf("pipeline %q: concurrency must be >= 0", c.Name)

@@ -15,6 +15,8 @@ import (
 	"github.com/thehvshah97/msgbridge/connectors/stdout"
 	"github.com/thehvshah97/msgbridge/core"
 	"github.com/thehvshah97/msgbridge/transforms/contains"
+	"github.com/thehvshah97/msgbridge/transforms/jsonremap"
+	"github.com/thehvshah97/msgbridge/transforms/route"
 )
 
 func main() {
@@ -44,6 +46,8 @@ func main() {
 	reg.RegisterSink("sqs", sqs.NewSink)
 	// Transforms
 	reg.RegisterTransform("contains", contains.New)
+	reg.RegisterTransform("json_remap", jsonremap.New)
+	reg.RegisterTransform("route", route.New)
 
 	pipeline, err := core.BuildPipeline(cfg, reg, logger)
 	if err != nil {

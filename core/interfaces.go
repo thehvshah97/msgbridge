@@ -16,6 +16,13 @@ type Sink interface {
 	Close() error
 }
 
+// BatchSink is an optional interface implemented by Sinks that can write
+// multiple messages in a single call (e.g., SQS SendMessageBatch or Kafka ProduceSync).
+// Partial failures should be returned as *BatchError so only failed items are retried or DLQ'd.
+type BatchSink interface {
+	WriteBatch(ctx context.Context, msgs []Message) error
+}
+
 // Transform processes a single Message and returns 0, 1, or many Messages:
 //   - 0 messages: filter / drop the message
 //   - 1 message:  pass through or mutate

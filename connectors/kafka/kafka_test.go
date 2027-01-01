@@ -25,13 +25,20 @@ func (f *fakeConsumer) Close() {}
 type fakeProducer struct {
 	produced []*kgo.Record
 	err      error
+	errByIdx map[int]error
 }
 
 func (f *fakeProducer) ProduceSync(_ context.Context, rs ...*kgo.Record) kgo.ProduceResults {
 	f.produced = append(f.produced, rs...)
 	res := make(kgo.ProduceResults, len(rs))
 	for i, r := range rs {
-		res[i] = kgo.ProduceResult{Record: r, Err: f.err}
+		err := f.err
+		if f.errByIdx != nil {
+			if e, ok := f.errByIdx[i]; ok {
+				err = e
+			}
+		}
+		res[i] = kgo.ProduceResult{Record: r, Err: err}
 	}
 	return res
 }
@@ -121,5 +128,26 @@ func TestSinkWritePreservesKeyAndHeaders(t *testing.T) {
 	}
 	if len(rec.Headers) != 1 || rec.Headers[0].Key != "content-type" || string(rec.Headers[0].Value) != "application/json" {
 		t.Fatalf("unexpected headers: %+v", rec.Headers)
+	}
+}
+
+func TestSinkWriteBatchPartialFailure(t *testing.T) {
+	wantErr := errors.New("broker rejected record")
+	fp := &fakeProducer{errByIdx: map[int]error{1: wantErr}}
+	sink := &Sink{client: fp, topic: "orders-out"}
+
+	msgs := []core.Message{
+		core.NewMessage("test", []byte("one"), nil),
+		core.NewMessage("test", []byte("two"), nil),
+		core.NewMessage("test", []byte("three"), nil),
+	}
+
+	err := sink.WriteBatch(context.Background(), msgs)
+	if len(fp.produced) != 3 {
+		t.Fatalf("expected 3 produced records, got %d", len(fp.produced))
+	}
+	var be *core.BatchError
+	if !errors.As(err, &be) || len(be.Errors) != 1 || !errors.Is(be.Errors[1], wantErr) {
+		t.Fatalf("expected *core.BatchError for index 1 wrapping %v, got %v", wantErr, err)
 	}
 }

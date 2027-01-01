@@ -191,10 +191,13 @@ func (s *Source) Close() error {
 }
 
 // Sink produces core.Message values to a Kafka topic synchronously.
+// It implements core.BatchSink using ProduceSync with multiple records.
 type Sink struct {
 	client producerClient
 	topic  string
 }
+
+var _ core.BatchSink = (*Sink)(nil)
 
 // NewSink creates a Kafka Sink from raw JSON config.
 func NewSink(raw json.RawMessage) (core.Sink, error) {
@@ -223,6 +226,29 @@ func (s *Sink) Write(ctx context.Context, msg core.Message) error {
 		return fmt.Errorf("kafka produce topic %q: %w", s.topic, err)
 	}
 	return nil
+}
+
+// WriteBatch produces all msgs in a single ProduceSync call and reports any
+// per-record failures via *core.BatchError.
+func (s *Sink) WriteBatch(ctx context.Context, msgs []core.Message) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	recs := make([]*kgo.Record, len(msgs))
+	for i, msg := range msgs {
+		recs[i] = messageToRecord(s.topic, msg)
+	}
+	results := s.client.ProduceSync(ctx, recs...)
+	batchErrs := make(map[int]error)
+	for i, res := range results {
+		if res.Err != nil {
+			batchErrs[i] = fmt.Errorf("kafka produce topic %q: %w", s.topic, res.Err)
+		}
+	}
+	if len(batchErrs) == 0 {
+		return nil
+	}
+	return &core.BatchError{Errors: batchErrs}
 }
 
 func messageToRecord(topic string, msg core.Message) *kgo.Record {
