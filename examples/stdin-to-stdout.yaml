@@ -1,0 +1,7 @@
+name: stdin-to-stdout-yaml
+source:
+  type: stdin
+sink:
+  type: stdout
+  config:
+    format: json

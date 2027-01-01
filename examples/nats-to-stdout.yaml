@@ -1,0 +1,11 @@
+name: nats-to-stdout
+source:
+  type: nats
+  config:
+    url: nats://localhost:4222
+    subject: orders
+    queue_group: msgbridge
+sink:
+  type: stdout
+  config:
+    format: json

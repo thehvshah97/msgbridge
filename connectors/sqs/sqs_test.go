@@ -14,11 +14,11 @@ import (
 )
 
 type fakeSQSClient struct {
-	sent       []*awssqs.SendMessageInput
-	sentBatch  []*awssqs.SendMessageBatchInput
-	batchFn    func(params *awssqs.SendMessageBatchInput) (*awssqs.SendMessageBatchOutput, error)
-	deleted    []*awssqs.DeleteMessageInput
-	toRecv     []types.Message
+	sent      []*awssqs.SendMessageInput
+	sentBatch []*awssqs.SendMessageBatchInput
+	batchFn   func(params *awssqs.SendMessageBatchInput) (*awssqs.SendMessageBatchOutput, error)
+	deleted   []*awssqs.DeleteMessageInput
+	toRecv    []types.Message
 }
 
 func (f *fakeSQSClient) ReceiveMessage(_ context.Context, _ *awssqs.ReceiveMessageInput, _ ...func(*awssqs.Options)) (*awssqs.ReceiveMessageOutput, error) {
