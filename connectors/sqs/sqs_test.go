@@ -209,3 +209,28 @@ func TestSinkWriteBatchFIFOMissingGroupIDOnlyFailsBadEntry(t *testing.T) {
 		t.Fatalf("expected *core.BatchError for index 1, got %v", err)
 	}
 }
+
+func TestSinkWriteBatchSplitsByByteLimit(t *testing.T) {
+	fc := &fakeSQSClient{}
+	sink := &Sink{
+		client:   fc,
+		queueURL: "http://localhost:4566/000000000000/orders",
+	}
+
+	bigPayload := make([]byte, 100*1024) // 100 KiB each -> 2 fit in 256 KiB, 3rd splits into next batch
+	msgs := []core.Message{
+		core.NewMessage("test", bigPayload, nil),
+		core.NewMessage("test", bigPayload, nil),
+		core.NewMessage("test", bigPayload, nil),
+	}
+
+	if err := sink.WriteBatch(context.Background(), msgs); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(fc.sentBatch) != 2 {
+		t.Fatalf("expected 2 batches due to 256 KiB limit, got %d", len(fc.sentBatch))
+	}
+	if len(fc.sentBatch[0].Entries) != 2 || len(fc.sentBatch[1].Entries) != 1 {
+		t.Fatalf("unexpected batch sizes: %d and %d", len(fc.sentBatch[0].Entries), len(fc.sentBatch[1].Entries))
+	}
+}

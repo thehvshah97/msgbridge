@@ -12,9 +12,45 @@ import (
 )
 
 type fakeRedisClient struct {
-	acked  []string
-	added  []*redis.XAddArgs
-	addErr map[int]error
+	acked     []string
+	added     []*redis.XAddArgs
+	addErr    map[int]error
+	pipeCalls int
+}
+
+type fakePipeliner struct {
+	redis.Pipeliner
+	parent *fakeRedisClient
+	cmds   []*redis.StringCmd
+}
+
+func (p *fakePipeliner) XAdd(_ context.Context, a *redis.XAddArgs) *redis.StringCmd {
+	idx := len(p.parent.added)
+	p.parent.added = append(p.parent.added, a)
+	cmd := redis.NewStringCmd(context.Background())
+	if p.parent.addErr != nil {
+		if err, ok := p.parent.addErr[idx]; ok {
+			cmd.SetErr(err)
+		}
+	}
+	if cmd.Err() == nil {
+		cmd.SetVal("1-0")
+	}
+	p.cmds = append(p.cmds, cmd)
+	return cmd
+}
+
+func (p *fakePipeliner) Exec(_ context.Context) ([]redis.Cmder, error) {
+	p.parent.pipeCalls++
+	out := make([]redis.Cmder, len(p.cmds))
+	for i, c := range p.cmds {
+		out[i] = c
+	}
+	return out, nil
+}
+
+func (f *fakeRedisClient) Pipeline() redis.Pipeliner {
+	return &fakePipeliner{parent: f}
 }
 
 func (f *fakeRedisClient) XGroupCreateMkStream(_ context.Context, _, _, _ string) *redis.StatusCmd {
@@ -112,5 +148,8 @@ func TestSinkWriteAndWriteBatch(t *testing.T) {
 	}
 	if len(fc.added) != 2 || !fc.added[0].Approx || fc.added[0].MaxLen != 1000 {
 		t.Fatalf("unexpected XAddArgs: %+v", fc.added)
+	}
+	if fc.pipeCalls != 1 {
+		t.Fatalf("expected single pipelined Exec call, got %d", fc.pipeCalls)
 	}
 }

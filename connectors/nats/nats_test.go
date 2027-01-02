@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/nats-io/nats.go"
+	"github.com/thehvshah97/msgbridge/core"
 )
 
 type fakeSub struct {
@@ -71,5 +72,29 @@ func TestSourceReadAndSinkWrite(t *testing.T) {
 	}
 	if err := sink.Close(); err != nil || !fp.flushed || !fp.closed {
 		t.Fatalf("expected flush and close, got flushed=%v closed=%v err=%v", fp.flushed, fp.closed, err)
+	}
+}
+
+type fakeJSPub struct {
+	sent []*nats.Msg
+}
+
+func (f *fakeJSPub) PublishMsg(m *nats.Msg, _ ...nats.PubOpt) (*nats.PubAck, error) {
+	f.sent = append(f.sent, m)
+	return &nats.PubAck{Stream: "ORDERS", Sequence: 1}, nil
+}
+
+func TestJetStreamSinkWrite(t *testing.T) {
+	js := &fakeJSPub{}
+	sink := &Sink{js: js, subject: "orders.paid"}
+	msg := core.NewMessage("test", []byte(`{"id":1}`), nil)
+	msg.ID = "j1"
+	msg.Key = "k1"
+
+	if err := sink.Write(context.Background(), msg); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(js.sent) != 1 || js.sent[0].Subject != "orders.paid" || js.sent[0].Header.Get(idHeader) != "j1" {
+		t.Fatalf("unexpected JetStream publish: %+v", js.sent)
 	}
 }

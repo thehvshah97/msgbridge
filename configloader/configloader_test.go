@@ -81,3 +81,31 @@ func TestParseYAMLInvalid(t *testing.T) {
 		t.Fatal("expected validation error when sink is missing")
 	}
 }
+
+func TestExpandEnvAndLoadMulti(t *testing.T) {
+	t.Setenv("TEST_BROKER", "kafka:9092")
+	got := string(ExpandEnv([]byte(`brokers: ${TEST_BROKER}, fallback: ${UNSET_VAR:-default-val}, lit: $$10`)))
+	want := `brokers: kafka:9092, fallback: default-val, lit: $10`
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+
+	dir := t.TempDir()
+	multiPath := filepath.Join(dir, "multi.yaml")
+	multiYAML := `
+pipelines:
+  - name: p1
+    source: { type: stdin }
+    sink: { type: stdout }
+  - name: p2
+    source: { type: stdin }
+    sink: { type: stdout }
+`
+	if err := os.WriteFile(multiPath, []byte(multiYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgs, err := LoadMulti(multiPath)
+	if err != nil || len(cfgs) != 2 || cfgs[0].Name != "p1" || cfgs[1].Name != "p2" {
+		t.Fatalf("unexpected multi configs: %+v err=%v", cfgs, err)
+	}
+}

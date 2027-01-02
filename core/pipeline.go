@@ -37,6 +37,7 @@ type Pipeline struct {
 	ShutdownTimeout time.Duration
 	Logger          *slog.Logger
 	Metrics         Metrics
+	Tracer          Tracer
 
 	// randFloat64 allows deterministic jitter in tests; defaults to math/rand/v2.Float64.
 	randFloat64 func() float64
@@ -186,6 +187,10 @@ func (p *Pipeline) Run(ctx context.Context) error {
 	if metrics == nil {
 		metrics = NoopMetrics{}
 	}
+	tracer := p.Tracer
+	if tracer == nil {
+		tracer = NoopTracer{}
+	}
 
 	concurrency := max(p.Concurrency, 1)
 	batchSize := max(p.Batch.Size, 1)
@@ -292,7 +297,7 @@ func (p *Pipeline) Run(ctx context.Context) error {
 						msg.Complete(err)
 						continue
 					}
-					if err := p.processMessage(workCtx, msg, retry, logger, metrics, &processed, &dlqed, &failed); err != nil {
+					if err := p.processMessage(workCtx, msg, retry, logger, metrics, tracer, &processed, &dlqed, &failed); err != nil {
 						setFatalErr(err)
 					}
 				}
@@ -348,15 +353,18 @@ func (p *Pipeline) processMessage(
 	retry resolvedRetry,
 	logger *slog.Logger,
 	metrics Metrics,
+	tracer Tracer,
 	processed, dlqed, failed *atomic.Int64,
 ) error {
 	start := time.Now()
+	spanCtx, endSpan := tracer.Start(ctx, p.Name, &msg)
 	defer func() {
 		metrics.ObserveDuration(p.Name, time.Since(start))
 	}()
 
-	attempts, err := p.handleWithRetry(ctx, msg, retry, logger, metrics)
+	attempts, err := p.handleWithRetry(spanCtx, msg, retry, logger, metrics)
 	if err == nil {
+		endSpan(nil)
 		msg.Complete(nil)
 		processed.Add(1)
 		metrics.IncProcessed(p.Name)
@@ -364,7 +372,9 @@ func (p *Pipeline) processMessage(
 	}
 
 	// If drain timed out mid-retry or mid-write, nack so the source redelivers.
-	return p.failOrigin(ctx, msg, attempts, err, logger, metrics, dlqed, failed)
+	finalErr := p.failOrigin(spanCtx, msg, attempts, err, logger, metrics, dlqed, failed)
+	endSpan(finalErr)
+	return finalErr
 }
 
 func (p *Pipeline) failOrigin(
