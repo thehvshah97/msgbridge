@@ -1,0 +1,28 @@
+pipelines:
+  - name: webhook-to-stdout
+    source:
+      type: http
+      config:
+        addr: ${WEBHOOK_ADDR:-:8081}
+        path: /webhook
+    transforms:
+      - type: dedupe
+        config:
+          key_source: id
+          ttl: 5m
+      - type: json_schema
+        config:
+          schema:
+            type: object
+            required: [id, status]
+            properties:
+              id: { type: integer, minimum: 1 }
+              status: { type: string, enum: [paid, failed] }
+      - type: rate_limit
+        config:
+          rate_per_second: 100
+          burst: 20
+    sink:
+      type: stdout
+      config:
+        format: json

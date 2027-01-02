@@ -12,6 +12,7 @@ import (
 
 	"github.com/thehvshah97/msgbridge/configloader"
 	"github.com/thehvshah97/msgbridge/connectors/file"
+	httpconn "github.com/thehvshah97/msgbridge/connectors/http"
 	"github.com/thehvshah97/msgbridge/connectors/kafka"
 	natsconn "github.com/thehvshah97/msgbridge/connectors/nats"
 	"github.com/thehvshah97/msgbridge/connectors/rabbitmq"
@@ -26,6 +27,7 @@ func main() {
 	dlqPath := flag.String("dlq", "output/orders-dlq.jsonl", "path to DLQ JSONL file")
 	configPath := flag.String("config", "", "pipeline config JSON/YAML whose sink receives replayed messages")
 	addr := flag.String("addr", "127.0.0.1:8080", "listen address for the replay web UI")
+	rate := flag.Float64("rate", 0, "default replay rate limit in messages/sec (0 = unlimited)")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -49,6 +51,7 @@ func main() {
 	reg.RegisterSink("redis", redisstreams.NewSink)
 	reg.RegisterSink("rabbitmq", rabbitmq.NewSink)
 	reg.RegisterSink("nats", natsconn.NewSink)
+	reg.RegisterSink("http", httpconn.NewSink)
 
 	var sink core.Sink
 	if len(cfg.Sinks) > 0 {
@@ -71,9 +74,11 @@ func main() {
 	}
 	defer func() { _ = sink.Close() }()
 
+	replaySrv := replay.NewServer(*dlqPath, sink)
+	replaySrv.SetDefaultRate(*rate)
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           replay.NewServer(*dlqPath, sink).Handler(),
+		Handler:           replaySrv.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

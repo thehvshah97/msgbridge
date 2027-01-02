@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/nats-io/nats.go"
 	"github.com/thehvshah97/msgbridge/core"
@@ -15,17 +16,21 @@ const (
 	idHeader  = "X-Msgbridge-Id"
 )
 
-// SourceConfig configures a NATS Source.
+// SourceConfig configures a NATS Source (core NATS or optional JetStream).
 type SourceConfig struct {
 	URL        string `json:"url"`
 	Subject    string `json:"subject"`
 	QueueGroup string `json:"queue_group,omitempty"`
+	JetStream  bool   `json:"jetstream,omitempty"`
+	Stream     string `json:"stream,omitempty"`
+	Durable    string `json:"durable,omitempty"`
 }
 
-// SinkConfig configures a NATS Sink.
+// SinkConfig configures a NATS Sink (core NATS or optional JetStream).
 type SinkConfig struct {
-	URL     string `json:"url"`
-	Subject string `json:"subject"`
+	URL       string `json:"url"`
+	Subject   string `json:"subject"`
+	JetStream bool   `json:"jetstream,omitempty"`
 }
 
 type subAPI interface {
@@ -37,6 +42,10 @@ type pubAPI interface {
 	PublishMsg(m *nats.Msg) error
 	Flush() error
 	Close()
+}
+
+type jsPubAPI interface {
+	PublishMsg(m *nats.Msg, opts ...nats.PubOpt) (*nats.PubAck, error)
 }
 
 func parseSourceConfig(raw json.RawMessage) (SourceConfig, error) {
@@ -71,11 +80,13 @@ func parseSinkConfig(raw json.RawMessage) (SinkConfig, error) {
 	return cfg, nil
 }
 
-// Source subscribes synchronously to a NATS subject (optionally in a queue group).
+// Source subscribes synchronously to a NATS subject or JetStream consumer.
+// In JetStream mode, messages are manually Ack'd on nil and Nak'd on error.
 type Source struct {
-	conn    *nats.Conn
-	sub     subAPI
-	subject string
+	conn      *nats.Conn
+	sub       subAPI
+	subject   string
+	jetStream bool
 }
 
 // NewSource creates a NATS Source from raw JSON config.
@@ -91,20 +102,45 @@ func NewSource(raw json.RawMessage) (core.Source, error) {
 	}
 
 	var sub *nats.Subscription
-	if cfg.QueueGroup != "" {
-		sub, err = conn.QueueSubscribeSync(cfg.Subject, cfg.QueueGroup)
+	if cfg.JetStream {
+		js, err := conn.JetStream()
+		if err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("nats jetstream context: %w", err)
+		}
+		opts := []nats.SubOpt{nats.ManualAck()}
+		if cfg.Stream != "" {
+			opts = append(opts, nats.BindStream(cfg.Stream))
+		}
+		if cfg.Durable != "" {
+			opts = append(opts, nats.Durable(cfg.Durable))
+		}
+		if cfg.QueueGroup != "" {
+			sub, err = js.QueueSubscribeSync(cfg.Subject, cfg.QueueGroup, opts...)
+		} else {
+			sub, err = js.SubscribeSync(cfg.Subject, opts...)
+		}
+		if err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("nats jetstream subscribe %q: %w", cfg.Subject, err)
+		}
 	} else {
-		sub, err = conn.SubscribeSync(cfg.Subject)
-	}
-	if err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("nats subscribe %q: %w", cfg.Subject, err)
+		if cfg.QueueGroup != "" {
+			sub, err = conn.QueueSubscribeSync(cfg.Subject, cfg.QueueGroup)
+		} else {
+			sub, err = conn.SubscribeSync(cfg.Subject)
+		}
+		if err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("nats subscribe %q: %w", cfg.Subject, err)
+		}
 	}
 
 	return &Source{
-		conn:    conn,
-		sub:     sub,
-		subject: cfg.Subject,
+		conn:      conn,
+		sub:       sub,
+		subject:   cfg.Subject,
+		jetStream: cfg.JetStream,
 	}, nil
 }
 
@@ -116,11 +152,29 @@ func (s *Source) Read(ctx context.Context) (core.Message, error) {
 		}
 		return core.Message{}, fmt.Errorf("nats read %q: %w", s.subject, err)
 	}
-	return natsToMessage(nm), nil
+	return s.natsToMessage(nm), nil
 }
 
-func natsToMessage(nm *nats.Msg) core.Message {
-	msg := core.NewMessage("nats:"+nm.Subject, append([]byte(nil), nm.Data...), nil)
+func (s *Source) natsToMessage(nm *nats.Msg) core.Message {
+	var ack core.AckFunc
+	if s.jetStream && nm.Reply != "" {
+		ack = func(err error) {
+			if err != nil {
+				if nakErr := nm.Nak(); nakErr != nil {
+					slog.Error("nats jetstream nak failed", "subject", s.subject, "err", nakErr)
+				}
+				return
+			}
+			if ackErr := nm.Ack(); ackErr != nil {
+				slog.Error("nats jetstream ack failed", "subject", s.subject, "err", ackErr)
+			}
+		}
+	}
+	return natsToMessageWithAck(nm, ack)
+}
+
+func natsToMessageWithAck(nm *nats.Msg, ack core.AckFunc) core.Message {
+	msg := core.NewMessage("nats:"+nm.Subject, append([]byte(nil), nm.Data...), ack)
 	for k := range nm.Header {
 		v := nm.Header.Get(k)
 		switch k {
@@ -145,9 +199,10 @@ func (s *Source) Close() error {
 	return nil
 }
 
-// Sink publishes core.Message values to a NATS subject with headers.
+// Sink publishes core.Message values to a NATS subject or JetStream stream.
 type Sink struct {
 	conn    pubAPI
+	js      jsPubAPI
 	subject string
 }
 
@@ -163,14 +218,31 @@ func NewSink(raw json.RawMessage) (core.Sink, error) {
 		return nil, fmt.Errorf("nats connect %q: %w", cfg.URL, err)
 	}
 
+	var js jsPubAPI
+	if cfg.JetStream {
+		jsCtx, err := conn.JetStream()
+		if err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("nats jetstream context: %w", err)
+		}
+		js = jsCtx
+	}
+
 	return &Sink{
 		conn:    conn,
+		js:      js,
 		subject: cfg.Subject,
 	}, nil
 }
 
 func (s *Sink) Write(_ context.Context, msg core.Message) error {
 	nm := messageToNATS(s.subject, msg)
+	if s.js != nil {
+		if _, err := s.js.PublishMsg(nm); err != nil {
+			return fmt.Errorf("nats jetstream publish %q: %w", s.subject, err)
+		}
+		return nil
+	}
 	if err := s.conn.PublishMsg(nm); err != nil {
 		return fmt.Errorf("nats publish %q: %w", s.subject, err)
 	}

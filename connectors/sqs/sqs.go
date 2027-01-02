@@ -19,12 +19,13 @@ import (
 )
 
 const (
-	defaultRegion   = "us-east-1"
-	deleteTimeout   = 5 * time.Second
-	maxSQSAttrs     = 10
-	maxSQSBatchSize = 10
-	defaultWaitSecs = 10
-	defaultMaxMsgs  = 10
+	defaultRegion    = "us-east-1"
+	deleteTimeout    = 5 * time.Second
+	maxSQSAttrs      = 10
+	maxSQSBatchSize  = 10
+	maxSQSBatchBytes = 256 * 1024 // 256 KiB SQS standard batch payload limit
+	defaultWaitSecs  = 10
+	defaultMaxMsgs   = 10
 )
 
 // SourceConfig configures an AWS SQS (or LocalStack) Source.
@@ -329,7 +330,8 @@ func (s *Sink) Write(ctx context.Context, msg core.Message) error {
 	return nil
 }
 
-// WriteBatch sends msgs using SQS SendMessageBatch in chunks of up to 10 entries.
+// WriteBatch sends msgs using SQS SendMessageBatch, chunked by both the
+// 10-message count limit and the 256 KiB total payload+attributes byte limit.
 // Any entry-level or chunk-level failures are returned in a *core.BatchError keyed
 // by the original index in msgs so succeeded messages are not retried.
 func (s *Sink) WriteBatch(ctx context.Context, msgs []core.Message) error {
@@ -338,38 +340,16 @@ func (s *Sink) WriteBatch(ctx context.Context, msgs []core.Message) error {
 	}
 
 	batchErrs := make(map[int]error)
-	for start := 0; start < len(msgs); start += maxSQSBatchSize {
-		end := min(start+maxSQSBatchSize, len(msgs))
-		entries := make([]types.SendMessageBatchRequestEntry, 0, end-start)
-		origIdxs := make([]int, 0, end-start)
+	var (
+		entries    []types.SendMessageBatchRequestEntry
+		origIdxs   []int
+		chunkBytes int
+	)
 
-		for i := start; i < end; i++ {
-			msg := msgs[i]
-			groupID, dedupID, err := s.buildFIFOParams(msg)
-			if err != nil {
-				batchErrs[i] = err
-				continue
-			}
-
-			entry := types.SendMessageBatchRequestEntry{
-				Id:                aws.String(strconv.Itoa(i)),
-				MessageBody:       aws.String(string(msg.Payload)),
-				MessageAttributes: s.buildMessageAttributes(msg.Headers),
-			}
-			if groupID != "" {
-				entry.MessageGroupId = aws.String(groupID)
-			}
-			if dedupID != "" {
-				entry.MessageDeduplicationId = aws.String(dedupID)
-			}
-			entries = append(entries, entry)
-			origIdxs = append(origIdxs, i)
-		}
-
+	flush := func() {
 		if len(entries) == 0 {
-			continue
+			return
 		}
-
 		resp, err := s.client.SendMessageBatch(ctx, &awssqs.SendMessageBatchInput{
 			QueueUrl: aws.String(s.queueURL),
 			Entries:  entries,
@@ -379,22 +359,62 @@ func (s *Sink) WriteBatch(ctx context.Context, msgs []core.Message) error {
 			for _, idx := range origIdxs {
 				batchErrs[idx] = wrapped
 			}
+		} else {
+			for _, f := range resp.Failed {
+				idx, parseErr := strconv.Atoi(aws.ToString(f.Id))
+				if parseErr != nil || idx < 0 || idx >= len(msgs) {
+					continue
+				}
+				batchErrs[idx] = fmt.Errorf("sqs batch send to %q [%s]: %s", s.queueURL, aws.ToString(f.Code), aws.ToString(f.Message))
+			}
+		}
+		entries = entries[:0]
+		origIdxs = origIdxs[:0]
+		chunkBytes = 0
+	}
+
+	for i, msg := range msgs {
+		groupID, dedupID, err := s.buildFIFOParams(msg)
+		if err != nil {
+			batchErrs[i] = err
 			continue
 		}
 
-		for _, f := range resp.Failed {
-			idx, parseErr := strconv.Atoi(aws.ToString(f.Id))
-			if parseErr != nil || idx < start || idx >= end {
-				continue
-			}
-			batchErrs[idx] = fmt.Errorf("sqs batch send to %q [%s]: %s", s.queueURL, aws.ToString(f.Code), aws.ToString(f.Message))
+		attrs := s.buildMessageAttributes(msg.Headers)
+		entry := types.SendMessageBatchRequestEntry{
+			Id:                aws.String(strconv.Itoa(i)),
+			MessageBody:       aws.String(string(msg.Payload)),
+			MessageAttributes: attrs,
 		}
+		if groupID != "" {
+			entry.MessageGroupId = aws.String(groupID)
+		}
+		if dedupID != "" {
+			entry.MessageDeduplicationId = aws.String(dedupID)
+		}
+
+		size := estimateEntrySize(msg.Payload, attrs)
+		if len(entries) >= maxSQSBatchSize || (len(entries) > 0 && chunkBytes+size > maxSQSBatchBytes) {
+			flush()
+		}
+		entries = append(entries, entry)
+		origIdxs = append(origIdxs, i)
+		chunkBytes += size
 	}
+	flush()
 
 	if len(batchErrs) == 0 {
 		return nil
 	}
 	return &core.BatchError{Errors: batchErrs}
+}
+
+func estimateEntrySize(body []byte, attrs map[string]types.MessageAttributeValue) int {
+	n := len(body)
+	for k, v := range attrs {
+		n += len(k) + len(aws.ToString(v.DataType)) + len(aws.ToString(v.StringValue))
+	}
+	return n
 }
 
 func (s *Sink) Close() error {

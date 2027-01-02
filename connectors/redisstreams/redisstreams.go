@@ -49,6 +49,7 @@ type clientAPI interface {
 	XRead(ctx context.Context, a *redis.XReadArgs) *redis.XStreamSliceCmd
 	XAck(ctx context.Context, stream, group string, ids ...string) *redis.IntCmd
 	XAdd(ctx context.Context, a *redis.XAddArgs) *redis.StringCmd
+	Pipeline() redis.Pipeliner
 	Close() error
 }
 
@@ -317,14 +318,22 @@ func (s *Sink) Write(ctx context.Context, msg core.Message) error {
 	return nil
 }
 
-// WriteBatch writes all messages and reports per-message errors via *core.BatchError.
+// WriteBatch pipelines all XAdd commands in a single round-trip and reports
+// per-message errors via *core.BatchError.
 func (s *Sink) WriteBatch(ctx context.Context, msgs []core.Message) error {
 	if len(msgs) == 0 {
 		return nil
 	}
-	batchErrs := make(map[int]error)
+	pipe := s.client.Pipeline()
+	cmds := make([]*redis.StringCmd, len(msgs))
 	for i, msg := range msgs {
-		if err := s.client.XAdd(ctx, s.messageToArgs(msg)).Err(); err != nil {
+		cmds[i] = pipe.XAdd(ctx, s.messageToArgs(msg))
+	}
+	_, _ = pipe.Exec(ctx)
+
+	batchErrs := make(map[int]error)
+	for i, cmd := range cmds {
+		if err := cmd.Err(); err != nil {
 			batchErrs[i] = fmt.Errorf("redis xadd stream %q: %w", s.stream, err)
 		}
 	}

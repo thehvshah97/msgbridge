@@ -76,6 +76,11 @@ type PipelineConfig struct {
 	ShutdownTimeout Duration          `json:"shutdown_timeout,omitempty"`
 }
 
+// MultiPipelineConfig allows defining multiple named pipelines in a single config file.
+type MultiPipelineConfig struct {
+	Pipelines []PipelineConfig `json:"pipelines"`
+}
+
 // LoadPipelineConfig reads and parses a JSON pipeline config file.
 // Core stays zero-dependency; use configloader.Load for YAML + JSON support.
 func LoadPipelineConfig(path string) (PipelineConfig, error) {

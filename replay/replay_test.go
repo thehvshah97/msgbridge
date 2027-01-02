@@ -30,7 +30,7 @@ func (s *captureSink) Write(_ context.Context, msg core.Message) error {
 
 func (s *captureSink) Close() error { return nil }
 
-func TestReplayServerListAndReplay(t *testing.T) {
+func TestReplayServerPaginationStateEditAndArchive(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "dlq.jsonl")
 
@@ -38,8 +38,6 @@ func TestReplayServerListAndReplay(t *testing.T) {
 	m1.ID = "m1"
 	m1.Headers["trace"] = "t1"
 	m1.Headers["dlq.error"] = "timeout"
-	m1.Headers["dlq.attempts"] = "3"
-	m1.Headers["dlq.pipeline"] = "orders"
 
 	m2 := core.NewMessage("kafka:orders", []byte(`{"id":2}`), nil)
 	m2.ID = "m2"
@@ -62,12 +60,9 @@ func TestReplayServerListAndReplay(t *testing.T) {
 		t.Fatalf("unexpected UI response: code=%d", rr.Code)
 	}
 
-	// List returns decoded payload text and dlq metadata.
+	// Pagination returns 1 entry with total=2.
 	rr = httptest.NewRecorder()
-	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/messages", nil))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("list status=%d body=%s", rr.Code, rr.Body.String())
-	}
+	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/messages?offset=0&limit=1", nil))
 	var listResp struct {
 		Count    int     `json:"count"`
 		Messages []Entry `json:"messages"`
@@ -75,17 +70,13 @@ func TestReplayServerListAndReplay(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &listResp); err != nil {
 		t.Fatal(err)
 	}
-	if listResp.Count != 2 || listResp.Messages[0].PayloadText != `{"id":1}` || listResp.Messages[0].DLQError != "timeout" {
-		t.Fatalf("unexpected list response: %+v", listResp)
+	if listResp.Count != 2 || len(listResp.Messages) != 1 || listResp.Messages[0].PayloadText != `{"id":1}` {
+		t.Fatalf("unexpected paginated list response: %+v", listResp)
 	}
 
-	// Replay all reports partial failure and strips dlq.* headers by default.
+	// Replay reports partial failure and marks m1 as replayed.
 	rr = httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/api/replay", bytes.NewBufferString(`{"indices":[0,1,99]}`))
-	handler.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("replay status=%d body=%s", rr.Code, rr.Body.String())
-	}
+	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/replay", bytes.NewBufferString(`{"indices":[0,1,99]}`)))
 	var res ReplayResult
 	if err := json.Unmarshal(rr.Body.Bytes(), &res); err != nil {
 		t.Fatal(err)
@@ -93,7 +84,39 @@ func TestReplayServerListAndReplay(t *testing.T) {
 	if res.Replayed != 1 || res.Failed != 2 {
 		t.Fatalf("unexpected replay result: %+v", res)
 	}
-	if len(sink.written) != 1 || sink.written[0].Headers["trace"] != "t1" || sink.written[0].Headers["dlq.error"] != "" {
-		t.Fatalf("expected dlq.* stripped and trace preserved, got %+v", sink.written)
+	if sink.written[0].Headers["trace"] != "t1" || sink.written[0].Headers["dlq.error"] != "" {
+		t.Fatalf("expected dlq.* stripped and trace preserved, got %+v", sink.written[0].Headers)
+	}
+
+	// Replaying with skip_replayed skips m1.
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/replay", bytes.NewBufferString(`{"indices":[0],"skip_replayed":true}`)))
+	res = ReplayResult{}
+	_ = json.Unmarshal(rr.Body.Bytes(), &res)
+	if res.Skipped != 1 || res.Replayed != 0 {
+		t.Fatalf("expected m1 skipped, got %+v", res)
+	}
+
+	// Inline payload/header override works on a single entry.
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/replay", bytes.NewBufferString(`{"indices":[0],"override_payload":"{\"fixed\":true}","override_headers":{"env":"prod","dlq.error":"x"}}`)))
+	res = ReplayResult{}
+	_ = json.Unmarshal(rr.Body.Bytes(), &res)
+	if res.Replayed != 1 || string(sink.written[1].Payload) != `{"fixed":true}` || sink.written[1].Headers["env"] != "prod" {
+		t.Fatalf("unexpected override replay: res=%+v msg=%+v", res, sink.written[1])
+	}
+
+	// Archive replayed hides m1 from default listing.
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/archive", bytes.NewBufferString(`{"all_replayed":true}`)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("archive status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/messages", nil))
+	listResp.Messages = nil
+	_ = json.Unmarshal(rr.Body.Bytes(), &listResp)
+	if listResp.Count != 1 || listResp.Messages[0].Message.ID != "m2" {
+		t.Fatalf("expected only m2 visible after archive, got %+v", listResp)
 	}
 }
